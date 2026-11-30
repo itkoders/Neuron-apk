@@ -83,11 +83,29 @@ jobs:
             -PVERSION_CODE="$GITHUB_RUN_NUMBER" \
             -PVERSION_NAME="1.0.$GITHUB_RUN_NUMBER"
 
+      - name: Align, sign, and verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          ALIGNED="$RUNNER_TEMP/neuron-aligned.apk"
+          SIGNED="$RUNNER_TEMP/neuron-signed.apk"
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -f -p 4 "$APK" "$ALIGNED"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+            --ks debug.keystore \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "$SIGNED" "$ALIGNED"
+          mv "$SIGNED" "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$APK"
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: NEURON-debug-APK
-          path: app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -97,4 +115,4 @@ jobs:
           tag_name: neuron-debug-${{ github.run_number }}
           name: NEURON APK build ${{ github.run_number }}
           generate_release_notes: true
-          files: app/build/outputs/apk/debug/*.apk
+          files: app/build/outputs/apk/debug/app-debug.apk
