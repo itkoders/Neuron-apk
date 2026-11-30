@@ -178,7 +178,8 @@ export const completeTeacherTelegramLogin = onRequest(
       if (claim === "used") return jsonError(res, 409, "Bu kirish so‘rovi allaqachon ishlatilgan.");
       if (claim === "confirmed") {
         res.set("Cache-Control", "no-store");
-        return res.status(200).json({ ok: true });
+        res.status(200).json({ ok: true });
+        return;
       }
 
       try {
@@ -231,10 +232,12 @@ export const pollTeacherTelegramLogin = onRequest(
         if (!(data.expiresAt instanceof Timestamp) || data.expiresAt.toMillis() < Date.now()) {
           await requestRef.update({ status: "expired" });
           res.set("Cache-Control", "no-store");
-          return res.status(200).json({ status: "expired" });
+          res.status(200).json({ status: "expired" });
+          return;
         }
         res.set("Cache-Control", "no-store");
-        return res.status(200).json({ status: data.status });
+        res.status(200).json({ status: data.status });
+        return;
       }
 
       if (data.status !== "confirmed" || typeof data.uid !== "string") {
