@@ -7,7 +7,6 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
-import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -38,6 +37,19 @@ object GoogleAuthHelper {
 
     private const val TAG = "Auth"
 
+    // google-services.json may not contain an OAuth web client yet.
+    // Resolve the generated resource dynamically so the project still compiles,
+    // and report a clear runtime message instead of referencing a missing R field.
+    private fun getWebClientId(context: Context): String? {
+        val resourceId = context.resources.getIdentifier(
+            "default_web_client_id",
+            "string",
+            context.packageName
+        )
+        if (resourceId == 0) return null
+        return context.getString(resourceId).takeIf { it.isNotBlank() }
+    }
+
     fun attemptAutoSignIn(
         context: Context,
         credentialManager: CredentialManager,
@@ -49,9 +61,7 @@ object GoogleAuthHelper {
             onAuthSuccess()
             return
         }
-        val clientId = try {
-            context.getString(R.string.default_web_client_id)
-        } catch (_: Exception) {
+        val clientId = getWebClientId(context) ?: run {
             onUnauthenticated()
             return
         }
@@ -87,10 +97,8 @@ object GoogleAuthHelper {
         scope: CoroutineScope,
         onAuthCancelled: () -> Unit = {}
     ) {
-        val clientId = try {
-            context.getString(R.string.default_web_client_id)
-        } catch (_: Exception) {
-            onAuthError("Google Sign-In sozlamasi topilmadi: default_web_client_id mavjud emas.")
+        val clientId = getWebClientId(context) ?: run {
+            onAuthError("Google orqali kirish sozlanmagan: Firebase google-services.json faylida Web OAuth client ID yo'q.")
             return
         }
         val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
