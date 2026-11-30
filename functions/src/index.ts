@@ -116,7 +116,12 @@ export const createTeacherTelegramLogin = onRequest(
 );
 
 export const completeTeacherTelegramLogin = onRequest(
-  { region: REGION, secrets: [BOT_TOKEN], maxInstances: 20 },
+  {
+    region: REGION,
+    secrets: [BOT_TOKEN],
+    maxInstances: 20,
+    cors: ["https://neuron-talim-nazorati.web.app"]
+  },
   async (req, res) => {
     if (req.method !== "POST") return jsonError(res, 405, "Faqat POST so‘rovi qabul qilinadi.");
     try {
