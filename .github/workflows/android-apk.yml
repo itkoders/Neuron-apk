@@ -35,6 +35,28 @@ jobs:
           unzip -q gradle-9.3.1-bin.zip -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/gradle-9.3.1/bin" >> "$GITHUB_PATH"
 
+      # Keep the same debug signing key between builds so installed debug APKs
+      # can be updated without uninstalling the previous version.
+      - name: Restore persistent debug signing key
+        uses: actions/cache@v4
+        with:
+          path: debug.keystore
+          key: neuron-debug-signing-key-v1
+
+      - name: Create debug signing key if missing
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
       - name: Build debug APK
         run: gradle --no-daemon :app:assembleDebug
 
