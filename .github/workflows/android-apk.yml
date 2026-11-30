@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -35,8 +35,7 @@ jobs:
           unzip -q gradle-9.3.1-bin.zip -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/gradle-9.3.1/bin" >> "$GITHUB_PATH"
 
-      # Keep the same debug signing key between builds so installed debug APKs
-      # can be updated without uninstalling the previous version.
+      # Keep this signing key stable so updates install over existing debug builds.
       - name: Restore persistent debug signing key
         uses: actions/cache@v4
         with:
@@ -57,13 +56,21 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Build debug APK
-        run: gradle --no-daemon :app:assembleDebug
+      - name: Build versioned APK
+        run: gradle --no-daemon -PVERSION_CODE=${{ github.run_number + 1 }} -PVERSION_NAME=1.0.${{ github.run_number }} :app:assembleDebug
 
-      - name: Upload APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: neuron-debug-apk
+          name: neuron-apk-${{ github.run_number }}
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: NEURON APK v1.0.${{ github.run_number }}
+          generate_release_notes: true
+          files: app/build/outputs/apk/debug/*.apk
