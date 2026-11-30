@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="uz">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>NEURON — Telegram orqali kirish</title>
+  <style>
+    :root { color-scheme: light; font-family: Inter, system-ui, -apple-system, sans-serif; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+      color: #14213d; background: radial-gradient(circle at 15% 10%, #dceeff, transparent 42%),
+      linear-gradient(145deg, #f4f8ff, #eaf2ff);
+    }
+    main {
+      width: min(100%, 430px); padding: 32px 24px; text-align: center;
+      background: rgba(255,255,255,.92); border: 1px solid #d9e6f8;
+      border-radius: 26px; box-shadow: 0 22px 70px rgba(26,68,130,.13);
+    }
+    .logo {
+      width: 62px; height: 62px; margin: 0 auto 16px; display: grid; place-items: center;
+      border-radius: 20px; color: white; font-size: 28px; font-weight: 800;
+      background: linear-gradient(145deg,#1677e8,#1648a8);
+    }
+    h1 { margin: 0 0 8px; font-size: 25px; }
+    p { color: #52627a; line-height: 1.55; margin: 0 0 22px; }
+    #telegram-login { min-height: 48px; display: flex; justify-content: center; }
+    #status { min-height: 48px; margin-top: 18px; font-size: 14px; color: #52627a; }
+    .hint { margin-top: 16px; font-size: 12px; color: #7a8799; }
+    .ok { color: #147a4b !important; font-weight: 650; }
+    .error { color: #b42318 !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="logo">N</div>
+    <h1>NEURON</h1>
+    <p>Yangi ustoz akkauntini ochish uchun Telegram hisobingizni tasdiqlang.</p>
+    <div id="telegram-login"></div>
+    <div id="status">Telegram orqali tasdiqlash tugmasi yuklanmoqda…</div>
+    <div class="hint">Tasdiqlash bir martalik va qisqa muddatli. Bot tokeni ushbu sahifaga berilmaydi.</div>
+  </main>
+  <script>
+    const params = new URLSearchParams(location.hash.slice(1));
+    const requestId = params.get("requestId") || "";
+    const pollSecret = params.get("pollSecret") || "";
+    const statusEl = document.getElementById("status");
+    const loginEl = document.getElementById("telegram-login");
+
+    function showError(message) {
+      statusEl.textContent = message;
+      statusEl.className = "error";
+    }
+
+    async function onTelegramAuth(user) {
+      statusEl.textContent = "Telegram akkauntingiz tekshirilmoqda…";
+      statusEl.className = "";
+      try {
+        const response = await fetch(
+          "https://us-central1-neuron-talim-nazorati.cloudfunctions.net/completeTeacherTelegramLogin",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ requestId, pollSecret, authData: user })
+          }
+        );
+        const result = await response.json();
+        if (!response.ok || !result.ok) {
+          throw new Error(result.error || "Tasdiqlash amalga oshmadi.");
+        }
+        statusEl.textContent = "Tasdiqlandi! Endi NEURON ilovasiga qayting.";
+        statusEl.className = "ok";
+        loginEl.style.display = "none";
+      } catch (error) {
+        showError(error.message || "Tarmoq xatosi. Qayta urinib ko‘ring.");
+      }
+    }
+    window.onTelegramAuth = onTelegramAuth;
+
+    if (!/^[a-f0-9]{32}$/.test(requestId) || !/^[a-f0-9]{64}$/.test(pollSecret)) {
+      showError("Kirish havolasi noto‘g‘ri yoki muddati tugagan. Ilovadan qayta boshlang.");
+    } else {
+      const script = document.createElement("script");
+      script.async = true;
+      script.src = "https://telegram.org/js/telegram-widget.js?22";
+      script.setAttribute("data-telegram-login", "Neuronv2_bot");
+      script.setAttribute("data-size", "large");
+      script.setAttribute("data-userpic", "false");
+      script.setAttribute("data-request-access", "write");
+      script.setAttribute("data-onauth", "onTelegramAuth(user)");
+      script.onload = () => {
+        statusEl.textContent = "Telegram tugmasini bosib, hisobingizni tasdiqlang.";
+      };
+      script.onerror = () => showError("Telegram kirish oynasi yuklanmadi. Internetni tekshiring.");
+      loginEl.appendChild(script);
+    }
+  </script>
+</body>
+</html>
