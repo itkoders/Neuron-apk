@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import * as admin from "firebase-admin";
-import { Timestamp, type DocumentData } from "firebase-admin/firestore";
+import { getFirestore, Timestamp, type DocumentData } from "firebase-admin/firestore";
 import type { UserRecord } from "firebase-admin/auth";
 import { defineSecret } from "firebase-functions/params";
 import { onRequest } from "firebase-functions/v2/https";
@@ -11,7 +11,7 @@ const REGION = "us-central1";
 const BOT_TOKEN = defineSecret("TELEGRAM_BOT_TOKEN");
 const REQUESTS = "teacherTelegramLoginRequests";
 const REQUEST_TTL_MS = 5 * 60 * 1000;
-const db = admin.firestore();
+const db = getFirestore(admin.app(), "ai-studio-android-talimnaz-e4451e5e-afae-4d6a-9b6f-cd71e84e9505");
 
 function jsonError(res: any, status: number, error: string) {
   res.set("Cache-Control", "no-store");
