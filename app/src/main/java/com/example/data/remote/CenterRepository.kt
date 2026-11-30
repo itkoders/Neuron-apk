@@ -1,0 +1,1205 @@
+package com.example.data.remote
+
+import android.content.Context
+import com.example.R
+import com.example.data.local.AppDatabase
+import com.example.data.local.LocalBackupEntity
+import com.example.data.local.SyncConflictEntity
+import com.example.domain.model.AssessmentTest
+import com.example.domain.model.AttendanceRecord
+import com.example.domain.model.AttendanceStatus
+import com.example.domain.model.HomeworkRecord
+import com.example.domain.model.HomeworkStatus
+import com.example.domain.model.NotificationRecord
+import com.example.domain.model.NotificationType
+import com.example.domain.model.ParentPortalSnapshot
+import com.example.domain.model.PaymentRecord
+import com.example.domain.model.PaymentType
+import com.example.domain.model.StudentAnalytics
+import com.example.domain.model.StudentRecord
+import com.example.domain.model.StudyGroup
+import com.example.domain.model.TeacherRecord
+import com.example.domain.model.TestAttempt
+import com.example.domain.model.TestMode
+import com.example.domain.model.TestQuestion
+import com.example.domain.model.TutoringCenter
+import com.example.domain.model.UserProfile
+import com.example.domain.model.UserRole
+import com.example.domain.portal.PortalCredentialsGenerator
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.FirebaseFirestoreSettings
+import com.google.firebase.firestore.PersistentCacheSettings
+import com.google.firebase.firestore.snapshots
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.tasks.await
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+class CenterRepository(
+    dbProvider: () -> FirebaseFirestore,
+    localDbProvider: () -> AppDatabase,
+    private val auth: FirebaseAuth = Firebase.auth
+) {
+    private val db: FirebaseFirestore by lazy(dbProvider)
+    private val localDb: AppDatabase by lazy(localDbProvider)
+
+    constructor(
+        db: FirebaseFirestore,
+        localDb: AppDatabase,
+        auth: FirebaseAuth = Firebase.auth
+    ) : this(
+        dbProvider = { db },
+        localDbProvider = { localDb },
+        auth = auth
+    )
+
+    constructor(context: Context) : this(
+        dbProvider = {
+            FirebaseFirestore.getInstance(
+                context.applicationContext.getString(R.string.firestore_database_id)
+            ).apply {
+                try {
+                    firestoreSettings = FirebaseFirestoreSettings.Builder()
+                        .setLocalCacheSettings(
+                            PersistentCacheSettings.newBuilder()
+                                .setSizeBytes(100L * 1024L * 1024L)
+                                .build()
+                        )
+                        .build()
+                } catch (_: IllegalStateException) {
+                    // Settings already configured on this instance
+                }
+            }
+        },
+        localDbProvider = { AppDatabase.getInstance(context.applicationContext) }
+    )
+
+    private fun requireUserId(): String {
+        return auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Amalni bajarish uchun Google orqali tizimga kiring.")
+    }
+
+    private fun centerDoc(centerId: String) = db.collection("centers").document(centerId)
+
+    private inline fun <reified T> observeSubcollection(
+        centerId: String,
+        subcollection: String,
+        viewerUid: String
+    ): Flow<List<T>> = flow {
+        val uid = auth.currentUser?.uid
+        if (uid.isNullOrBlank() || uid != viewerUid || centerId.isBlank()) {
+            emit(emptyList())
+            return@flow
+        }
+        val path = "centers/$centerId/$subcollection"
+        emitAll(
+            centerDoc(centerId)
+                .collection(subcollection)
+                .whereArrayContains("memberUids", uid)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(T::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                .catch { error ->
+                    val fsError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fsError == null && error is CancellationException) throw error
+                    val toLog = fsError ?: (error as? Exception)
+                    if (toLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(toLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    /**
+     * Ensures user profile and default TutoringCenter exist on first sign-in.
+     * Returns the resolved centerId.
+     */
+    suspend fun ensureSessionInitialized(preferredCenterId: String?): Result<Pair<UserProfile, TutoringCenter>> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Tizimga kirilmagan"))
+        val email = auth.currentUser?.email.orEmpty()
+        val displayName = auth.currentUser?.displayName?.takeIf { it.isNotBlank() } ?: "O'qituvchi"
+        val isAdminEmail = auth.currentUser?.isEmailVerified == true && email.equals("itkoders@gmail.com", ignoreCase = true)
+
+        return try {
+            val userRef = db.collection("users").document(uid)
+            val userSnap = userRef.get().await()
+            var profile = userSnap.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+
+            val resolvedCenterId = preferredCenterId?.takeIf { it.isNotBlank() }
+                ?: profile?.centerId?.takeIf { it.isNotBlank() }
+                ?: uid
+
+            if (profile == null) {
+                val role = if (isAdminEmail) UserRole.ADMIN.name else UserRole.TEACHER.name
+                val payload = mapOf(
+                    "userId" to uid,
+                    "email" to email,
+                    "displayName" to displayName,
+                    "role" to role,
+                    "centerId" to resolvedCenterId,
+                    "subject" to "Umumiy",
+                    "active" to true,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                userRef.set(payload).await()
+                profile = UserProfile(
+                    id = uid,
+                    userId = uid,
+                    email = email,
+                    displayName = displayName,
+                    role = role,
+                    centerId = resolvedCenterId,
+                    subject = "Umumiy",
+                    active = true
+                )
+            }
+
+            val cRef = centerDoc(resolvedCenterId)
+            val cSnap = try {
+                cRef.get().await()
+            } catch (_: Exception) {
+                null
+            }
+            var center = cSnap?.toObject(TutoringCenter::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            if (center == null && resolvedCenterId == uid) {
+                val centerPayload = mapOf(
+                    "ownerUid" to uid,
+                    "name" to "Ta'lim Nazorati Markazi",
+                    "memberUids" to listOf(uid),
+                    "testWeight" to 50L,
+                    "attendanceWeight" to 25L,
+                    "homeworkWeight" to 25L,
+                    "parentPortalEnabled" to true,
+                    "version" to 1L,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                cRef.set(centerPayload).await()
+                center = TutoringCenter(
+                    id = uid,
+                    ownerUid = uid,
+                    name = "Ta'lim Nazorati Markazi",
+                    memberUids = listOf(uid),
+                    testWeight = 50L,
+                    attendanceWeight = 25L,
+                    homeworkWeight = 25L,
+                    parentPortalEnabled = true,
+                    version = 1L
+                )
+            } else if (center == null) {
+                // Fallback to personal center if invited center isn't accessible
+                val ownRef = centerDoc(uid)
+                val ownSnap = ownRef.get().await()
+                center = ownSnap.toObject(TutoringCenter::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: run {
+                        val centerPayload = mapOf(
+                            "ownerUid" to uid,
+                            "name" to "Ta'lim Nazorati Markazi",
+                            "memberUids" to listOf(uid),
+                            "testWeight" to 50L,
+                            "attendanceWeight" to 25L,
+                            "homeworkWeight" to 25L,
+                            "parentPortalEnabled" to true,
+                            "version" to 1L,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        ownRef.set(centerPayload).await()
+                        TutoringCenter(id = uid, ownerUid = uid, memberUids = listOf(uid))
+                    }
+            }
+
+            Result.success(profile to center)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "users/$uid")
+            Result.failure(e)
+        }
+    }
+
+    fun observeCenter(centerId: String, viewerUid: String): Flow<TutoringCenter?> = flow {
+        val uid = auth.currentUser?.uid
+        if (uid.isNullOrBlank() || uid != viewerUid || centerId.isBlank()) {
+            emit(null)
+            return@flow
+        }
+        emitAll(
+            centerDoc(centerId).snapshots()
+                .map { it.toObject(TutoringCenter::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                .catch { error ->
+                    val fsError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fsError == null && error is CancellationException) throw error
+                    throw error
+                }
+        )
+    }
+
+    fun observeTeachers(centerId: String, uid: String): Flow<List<TeacherRecord>> =
+        observeSubcollection(centerId, "teachers", uid)
+
+    fun observeGroups(centerId: String, uid: String): Flow<List<StudyGroup>> =
+        observeSubcollection(centerId, "groups", uid)
+
+    fun observeStudents(centerId: String, uid: String): Flow<List<StudentRecord>> =
+        observeSubcollection(centerId, "students", uid)
+
+    fun observeAttendance(centerId: String, uid: String): Flow<List<AttendanceRecord>> =
+        observeSubcollection(centerId, "attendance", uid)
+
+    fun observeHomework(centerId: String, uid: String): Flow<List<HomeworkRecord>> =
+        observeSubcollection(centerId, "homework", uid)
+
+    fun observeTests(centerId: String, uid: String): Flow<List<AssessmentTest>> =
+        observeSubcollection(centerId, "tests", uid)
+
+    fun observeTestAttempts(centerId: String, uid: String): Flow<List<TestAttempt>> =
+        observeSubcollection(centerId, "testAttempts", uid)
+
+    fun observePayments(centerId: String, uid: String): Flow<List<PaymentRecord>> =
+        observeSubcollection(centerId, "payments", uid)
+
+    fun observeNotifications(centerId: String, uid: String): Flow<List<NotificationRecord>> =
+        observeSubcollection(centerId, "notifications", uid)
+
+    fun observeConflicts(): Flow<List<SyncConflictEntity>> = flow {
+        emitAll(localDb.maintenanceDao().observeConflicts())
+    }.flowOn(Dispatchers.IO)
+
+    fun observeLatestBackup(): Flow<LocalBackupEntity?> = flow {
+        emitAll(localDb.maintenanceDao().observeLatestBackup())
+    }.flowOn(Dispatchers.IO)
+
+    suspend fun resolveLocalConflict(id: Int, strategy: String) {
+        localDb.maintenanceDao().markConflictResolved(id, strategy)
+    }
+
+    private suspend fun checkOptimisticVersion(
+        collectionName: String,
+        docId: String,
+        expectedVersion: Long,
+        localSummary: String
+    ) {
+        try {
+            val snap = db.document(collectionName).get().await()
+            val remoteVersion = snap.getLong("version") ?: expectedVersion
+            if (remoteVersion > expectedVersion) {
+                localDb.maintenanceDao().insertConflict(
+                    SyncConflictEntity(
+                        collectionName = collectionName.substringBeforeLast("/"),
+                        documentId = docId,
+                        localSummary = localSummary,
+                        remoteSummary = "Bulut versiyasi: v$remoteVersion (lokal: v$expectedVersion)",
+                        resolutionStrategy = "Oxirgi yangilanish saqlandi (LWW + v${remoteVersion + 1})"
+                    )
+                )
+            }
+        } catch (_: Exception) {
+            // Offline: Firestore persistent cache queues write cleanly
+        }
+    }
+
+    // --- MUTATIONS ---
+
+    suspend fun updateCenterWeights(
+        center: TutoringCenter,
+        name: String,
+        testWeight: Int,
+        attendanceWeight: Int,
+        homeworkWeight: Int,
+        parentPortalEnabled: Boolean
+    ): Result<Unit> {
+        val path = "centers/${center.id}"
+        return try {
+            requireUserId()
+            require(testWeight + attendanceWeight + homeworkWeight == 100) {
+                "Baholash foizlari yig'indisi 100% bo'lishi shart."
+            }
+            centerDoc(center.id).update(
+                mapOf(
+                    "name" to name.trim().take(120),
+                    "testWeight" to testWeight.toLong(),
+                    "attendanceWeight" to attendanceWeight.toLong(),
+                    "homeworkWeight" to homeworkWeight.toLong(),
+                    "parentPortalEnabled" to parentPortalEnabled,
+                    "version" to center.version + 1L,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun addTeacher(
+        center: TutoringCenter,
+        fullName: String,
+        email: String,
+        phone: String,
+        subject: String,
+        teacherUidInput: String
+    ): Result<Unit> {
+        val id = UUID.randomUUID().toString().replace("-", "").take(20)
+        val path = "centers/${center.id}/teachers/$id"
+        return try {
+            val uid = requireUserId()
+            val cleanTeacherUid = teacherUidInput.trim().ifBlank { "teacher_${id.take(8)}" }
+            val updatedMembers = (center.memberUids + cleanTeacherUid).distinct().take(50)
+            val payload = mapOf(
+                "ownerUid" to center.ownerUid,
+                "teacherUid" to cleanTeacherUid,
+                "memberUids" to updatedMembers,
+                "fullName" to fullName.trim().take(120),
+                "email" to email.trim().take(200),
+                "phone" to phone.trim().take(40),
+                "subject" to subject.trim().take(100),
+                "active" to true,
+                "version" to 1L,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            centerDoc(center.id).collection("teachers").document(id).set(payload).await()
+            if (cleanTeacherUid != uid && !center.memberUids.contains(cleanTeacherUid)) {
+                centerDoc(center.id).update(
+                    mapOf(
+                        "memberUids" to updatedMembers,
+                        "version" to center.version + 1L,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun addOrUpdateGroup(
+        center: TutoringCenter,
+        existingGroup: StudyGroup?,
+        name: String,
+        subject: String,
+        teacherName: String,
+        scheduleDays: String,
+        lessonTime: String
+    ): Result<Unit> {
+        val id = existingGroup?.id?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString().replace("-", "").take(20)
+        val path = "centers/${center.id}/groups/$id"
+        return try {
+            val uid = requireUserId()
+            val ref = centerDoc(center.id).collection("groups").document(id)
+            if (existingGroup == null) {
+                val payload = mapOf(
+                    "ownerUid" to center.ownerUid,
+                    "teacherUid" to uid,
+                    "memberUids" to center.memberUids.ifEmpty { listOf(uid) },
+                    "name" to name.trim().take(100),
+                    "subject" to subject.trim().take(100),
+                    "teacherName" to teacherName.trim().take(120),
+                    "scheduleDays" to scheduleDays.trim().take(100),
+                    "lessonTime" to lessonTime.trim().take(50),
+                    "version" to 1L,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                ref.set(payload).await()
+            } else {
+                checkOptimisticVersion(path, id, existingGroup.version, "Guruh: $name")
+                ref.update(
+                    mapOf(
+                        "name" to name.trim().take(100),
+                        "subject" to subject.trim().take(100),
+                        "teacherName" to teacherName.trim().take(120),
+                        "scheduleDays" to scheduleDays.trim().take(100),
+                        "lessonTime" to lessonTime.trim().take(50),
+                        "version" to existingGroup.version + 1L,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun addOrUpdateStudent(
+        center: TutoringCenter,
+        existingStudent: StudentRecord?,
+        fullName: String,
+        phone: String,
+        parentPhone: String,
+        group: StudyGroup?,
+        subject: String,
+        enrolledDate: String,
+        monthlyFee: Double,
+        discountPercent: Double,
+        portalLogin: String = "",
+        portalCode: String = ""
+    ): Result<StudentRecord> {
+        val id = existingStudent?.id?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString().replace("-", "").take(20)
+        val path = "centers/${center.id}/students/$id"
+        return try {
+            val uid = requireUserId()
+            val ref = centerDoc(center.id).collection("students").document(id)
+            val resolvedGroupId = group?.id.orEmpty()
+            val resolvedGroupName = group?.name ?: existingStudent?.groupName.orEmpty().ifBlank { "Guruhsiz" }
+            val resolvedSubject = subject.trim().ifBlank { group?.subject.orEmpty().ifBlank { "Umumiy" } }
+            val resolvedMembers = center.memberUids.ifEmpty { listOf(uid) }
+
+            val generated = PortalCredentialsGenerator.generateForStudent(fullName)
+            val finalLogin = PortalCredentialsGenerator.normalizeLogin(portalLogin)
+                .ifBlank { existingStudent?.portalLogin?.takeIf { it.isNotBlank() } ?: generated.login }
+                .take(64)
+            val finalCode = PortalCredentialsGenerator.normalizeCode(portalCode)
+                .ifBlank { existingStudent?.portalCode?.takeIf { it.isNotBlank() } ?: generated.code }
+                .take(32)
+            val finalPortalKey = PortalCredentialsGenerator.computePortalKey(finalLogin, finalCode)
+
+            val savedVersion = if (existingStudent == null) 1L else existingStudent.version + 1L
+
+            if (existingStudent == null) {
+                val payload = mapOf(
+                    "ownerUid" to center.ownerUid,
+                    "teacherUid" to uid,
+                    "memberUids" to resolvedMembers,
+                    "fullName" to fullName.trim().take(120),
+                    "phone" to phone.trim().take(40),
+                    "parentPhone" to parentPhone.trim().take(40),
+                    "groupId" to resolvedGroupId,
+                    "groupName" to resolvedGroupName,
+                    "subject" to resolvedSubject.take(100),
+                    "enrolledDate" to enrolledDate.trim().take(32),
+                    "monthlyFee" to monthlyFee.coerceAtLeast(0.0),
+                    "discountPercent" to discountPercent.coerceIn(0.0, 100.0),
+                    "portalLogin" to finalLogin,
+                    "portalCode" to finalCode,
+                    "portalKey" to finalPortalKey,
+                    "version" to 1L,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                ref.set(payload).await()
+            } else {
+                checkOptimisticVersion(path, id, existingStudent.version, "O'quvchi: $fullName")
+                ref.update(
+                    mapOf(
+                        "fullName" to fullName.trim().take(120),
+                        "phone" to phone.trim().take(40),
+                        "parentPhone" to parentPhone.trim().take(40),
+                        "groupId" to resolvedGroupId,
+                        "groupName" to resolvedGroupName,
+                        "subject" to resolvedSubject.take(100),
+                        "enrolledDate" to enrolledDate.trim().take(32),
+                        "monthlyFee" to monthlyFee.coerceAtLeast(0.0),
+                        "discountPercent" to discountPercent.coerceIn(0.0, 100.0),
+                        "portalLogin" to finalLogin,
+                        "portalCode" to finalCode,
+                        "portalKey" to finalPortalKey,
+                        "version" to savedVersion,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+
+                val oldKey = existingStudent.portalKey
+                if (oldKey.isNotBlank() && oldKey != finalPortalKey && oldKey.matches(Regex("^[a-f0-9]{64}$"))) {
+                    try {
+                        db.collection("parentPortals").document(oldKey).delete().await()
+                    } catch (_: Exception) {
+                        // Non-fatal cleanup
+                    }
+                }
+            }
+
+            Result.success(
+                StudentRecord(
+                    id = id,
+                    ownerUid = existingStudent?.ownerUid?.ifBlank { center.ownerUid } ?: center.ownerUid,
+                    teacherUid = existingStudent?.teacherUid?.ifBlank { uid } ?: uid,
+                    memberUids = existingStudent?.memberUids?.ifEmpty { resolvedMembers } ?: resolvedMembers,
+                    fullName = fullName.trim().take(120),
+                    phone = phone.trim().take(40),
+                    parentPhone = parentPhone.trim().take(40),
+                    groupId = resolvedGroupId,
+                    groupName = resolvedGroupName,
+                    subject = resolvedSubject.take(100),
+                    enrolledDate = enrolledDate.trim().take(32),
+                    monthlyFee = monthlyFee.coerceAtLeast(0.0),
+                    discountPercent = discountPercent.coerceIn(0.0, 100.0),
+                    portalLogin = finalLogin,
+                    portalCode = finalCode,
+                    portalKey = finalPortalKey,
+                    version = savedVersion
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteStudent(center: TutoringCenter, studentId: String, portalKey: String = ""): Result<Unit> {
+        val path = "centers/${center.id}/students/$studentId"
+        return try {
+            requireUserId()
+            centerDoc(center.id).collection("students").document(studentId).delete().await()
+            if (portalKey.isNotBlank() && portalKey.matches(Regex("^[a-f0-9]{64}$"))) {
+                try {
+                    db.collection("parentPortals").document(portalKey).delete().await()
+                } catch (_: Exception) {
+                    // Best effort cleanup
+                }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun syncParentPortalSnapshot(
+        center: TutoringCenter,
+        student: StudentRecord,
+        analytics: StudentAnalytics,
+        teacherName: String,
+        attempts: List<TestAttempt>,
+        attendance: List<AttendanceRecord>,
+        homework: List<HomeworkRecord>,
+        payments: List<PaymentRecord>,
+        notifications: List<NotificationRecord>
+    ): Result<Unit> {
+        val portalKey = student.portalKey.takeIf { it.matches(Regex("^[a-f0-9]{64}$")) }
+            ?: run {
+                if (student.portalLogin.isBlank() || student.portalCode.isBlank()) {
+                    return Result.success(Unit)
+                }
+                PortalCredentialsGenerator.computePortalKey(student.portalLogin, student.portalCode)
+            }
+        val path = "parentPortals/$portalKey"
+        return try {
+            val uid = requireUserId()
+            val ref = db.collection("parentPortals").document(portalKey)
+
+            val stuAttempts = attempts.filter { it.studentId == student.id }.sortedByDescending { it.submittedAtEpoch }
+            val stuAttendance = attendance.filter { it.studentId == student.id }.sortedByDescending { it.date }
+            val stuHomework = homework.filter { it.studentId == student.id }.sortedByDescending { it.assignedDate }
+            val stuPayments = payments.filter { it.studentId == student.id }.sortedByDescending { it.paymentDate }
+            val stuAlerts = notifications
+                .filter { it.studentId == student.id || it.studentId.isBlank() }
+                .sortedByDescending { it.createdAtEpoch }
+
+            val scoresHistory = stuAttempts.sortedBy { it.submittedAtEpoch }
+                .takeLast(30)
+                .map { it.percentage.coerceIn(0.0, 100.0) }
+
+            val testsJson = JSONArray(
+                stuAttempts.take(12).map { a ->
+                    JSONObject().apply {
+                        put("title", a.testTitle)
+                        put("mode", a.modeEnum().labelUz)
+                        put("correct", a.correctCount)
+                        put("total", a.correctCount + a.wrongCount)
+                        put("pct", a.percentage)
+                        put("theta", a.raschTheta)
+                        put("wrong", a.wrongQuestions.joinToString(", "))
+                        put("epoch", a.submittedAtEpoch)
+                    }
+                }
+            ).toString().take(14800)
+
+            val attJson = JSONArray(
+                stuAttendance.take(15).map { att ->
+                    JSONObject().apply {
+                        put("date", att.date)
+                        put("status", att.statusEnum().labelUz)
+                        put("statusKey", att.status)
+                        put("note", att.note)
+                    }
+                }
+            ).toString().take(14800)
+
+            val hwJson = JSONArray(
+                stuHomework.take(12).map { hw ->
+                    JSONObject().apply {
+                        put("date", hw.assignedDate)
+                        put("title", hw.title)
+                        put("status", hw.statusEnum().labelUz)
+                        put("statusKey", hw.completionStatus)
+                        put("score", hw.readinessScore)
+                        put("comment", hw.teacherComment)
+                    }
+                }
+            ).toString().take(14800)
+
+            val payJson = JSONArray(
+                stuPayments.take(12).map { p ->
+                    JSONObject().apply {
+                        put("date", p.paymentDate)
+                        put("month", p.monthKey)
+                        put("amount", p.paidAmount)
+                        put("debt", p.debtAmount)
+                        put("type", p.typeEnum().labelUz)
+                        put("note", p.note)
+                    }
+                }
+            ).toString().take(14800)
+
+            val alertJson = JSONArray(
+                stuAlerts.take(10).map { n ->
+                    JSONObject().apply {
+                        put("type", n.typeEnum().labelUz)
+                        put("title", n.title)
+                        put("message", n.message)
+                        put("epoch", n.createdAtEpoch)
+                    }
+                }
+            ).toString().take(14800)
+
+            val resolvedMembers = student.memberUids.ifEmpty { center.memberUids }.ifEmpty { listOf(uid) }
+            val resolvedTeacherUid = student.teacherUid.ifBlank { uid }
+            val resolvedOwnerUid = student.ownerUid.ifBlank { center.ownerUid }.ifBlank { uid }
+
+            val existingSnap = try { ref.get().await() } catch (_: Exception) { null }
+            val commonFields = mapOf(
+                "teacherUid" to resolvedTeacherUid,
+                "memberUids" to resolvedMembers,
+                "centerName" to center.name.trim().ifBlank { "Ta'lim Nazorati Markazi" }.take(120),
+                "studentName" to student.fullName.trim().ifBlank { "O'quvchi" }.take(120),
+                "groupName" to student.groupName.trim().ifBlank { "Guruhsiz" }.take(100),
+                "subject" to student.subject.trim().ifBlank { "Umumiy" }.take(100),
+                "teacherName" to teacherName.trim().take(120),
+                "enrolledDate" to student.enrolledDate.trim().take(32),
+                "portalLogin" to student.portalLogin.trim().ifBlank { "oquvchi" }.take(64),
+                "parentPortalEnabled" to center.parentPortalEnabled,
+                "overallRatingScore" to analytics.overallRatingScore.coerceIn(0.0, 100.0),
+                "averageTestPercent" to analytics.averageTestPercent.coerceIn(0.0, 100.0),
+                "attendancePercent" to analytics.attendancePercent.coerceIn(0.0, 100.0),
+                "homeworkCompletionPercent" to analytics.homeworkCompletionPercent.coerceIn(0.0, 100.0),
+                "averageReadinessScore" to analytics.averageReadinessScore.coerceIn(0.0, 100.0),
+                "raschTheta" to (analytics.raschTheta ?: 0.0),
+                "hasRaschTheta" to (analytics.raschTheta != null),
+                "raschLevelUz" to analytics.raschLevelUz.take(80),
+                "presentCount" to analytics.presentCount.toLong().coerceAtLeast(0L),
+                "absentCount" to analytics.absentCount.toLong().coerceAtLeast(0L),
+                "lateCount" to analytics.lateCount.toLong().coerceAtLeast(0L),
+                "excusedCount" to analytics.excusedCount.toLong().coerceAtLeast(0L),
+                "currentMonthDue" to analytics.currentMonthDue.coerceAtLeast(0.0),
+                "currentMonthPaid" to analytics.currentMonthPaid.coerceAtLeast(0.0),
+                "currentMonthDebt" to analytics.currentMonthDebt.coerceAtLeast(0.0),
+                "testScoresHistory" to scoresHistory,
+                "recentTestsJson" to testsJson,
+                "recentAttendanceJson" to attJson,
+                "recentHomeworkJson" to hwJson,
+                "recentPaymentsJson" to payJson,
+                "recentAlertsJson" to alertJson,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+
+            if (existingSnap != null && existingSnap.exists()) {
+                val nextVersion = (existingSnap.getLong("version") ?: 1L) + 1L
+                ref.update(commonFields + ("version" to nextVersion)).await()
+            } else {
+                val createPayload = commonFields + mapOf(
+                    "ownerUid" to resolvedOwnerUid,
+                    "centerId" to center.id,
+                    "studentId" to student.id,
+                    "version" to 1L,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+                ref.set(createPayload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeParentPortal(portalKey: String): Flow<ParentPortalSnapshot?> = flow {
+        val uid = auth.currentUser?.uid
+        if (uid.isNullOrBlank() || !portalKey.matches(Regex("^[a-f0-9]{64}$"))) {
+            emit(null)
+            return@flow
+        }
+        val path = "parentPortals/$portalKey"
+        emitAll(
+            db.collection("parentPortals").document(portalKey)
+                .snapshots()
+                .map { snap ->
+                    snap.toObject(ParentPortalSnapshot::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                .catch { error ->
+                    val fsError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fsError == null && error is CancellationException) throw error
+                    val toLog = fsError ?: (error as? Exception)
+                    if (toLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(toLog, OperationType.GET, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun verifyParentPortal(login: String, code: String): Result<Pair<String, ParentPortalSnapshot>> {
+        val cleanLogin = PortalCredentialsGenerator.normalizeLogin(login)
+        val cleanCode = PortalCredentialsGenerator.normalizeCode(code)
+        if (cleanLogin.isBlank() || cleanCode.isBlank()) {
+            return Result.failure(IllegalArgumentException("Login va kirish kodini kiriting."))
+        }
+        val portalKey = PortalCredentialsGenerator.computePortalKey(cleanLogin, cleanCode)
+        val path = "parentPortals/$portalKey"
+        return try {
+            requireUserId()
+            val snap = db.collection("parentPortals").document(portalKey).get().await()
+            if (!snap.exists()) {
+                return Result.failure(IllegalArgumentException("Login yoki kirish kodi noto'g'ri. O'qituvchingizdan tekshiring."))
+            }
+            val portal = snap.toObject(ParentPortalSnapshot::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                ?: return Result.failure(IllegalStateException("Kabinet ma'lumotlari o'qilmadi."))
+            if (!portal.parentPortalEnabled) {
+                return Result.failure(IllegalStateException("Ushbu o'quv markazida ota-ona kabineti vaqtincha o'chirilgan."))
+            }
+            Result.success(portalKey to portal)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            val msg = if (e is FirebaseFirestoreException && e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                "Login yoki kirish kodi noto'g'ri yoxud kabinet o'chirilgan."
+            } else {
+                e.localizedMessage ?: "Kabinetga kirishda xatolik yuz berdi."
+            }
+            Result.failure(IllegalStateException(msg, e))
+        }
+    }
+
+    suspend fun recordAttendance(
+        center: TutoringCenter,
+        student: StudentRecord,
+        date: String,
+        status: AttendanceStatus,
+        note: String,
+        existingRecord: AttendanceRecord?
+    ): Result<Unit> {
+        val docId = existingRecord?.id?.takeIf { it.isNotBlank() }
+            ?: "${student.id}_${date.replace("-", "")}"
+        val path = "centers/${center.id}/attendance/$docId"
+        return try {
+            val uid = requireUserId()
+            val ref = centerDoc(center.id).collection("attendance").document(docId)
+            val monthKey = date.take(7)
+            if (existingRecord == null) {
+                val payload = mapOf(
+                    "ownerUid" to center.ownerUid,
+                    "teacherUid" to uid,
+                    "memberUids" to center.memberUids.ifEmpty { listOf(uid) },
+                    "studentId" to student.id,
+                    "groupId" to student.groupId,
+                    "date" to date,
+                    "monthKey" to monthKey,
+                    "status" to status.name,
+                    "note" to note.trim().take(300),
+                    "version" to 1L,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != "" || it == note }
+                ref.set(payload).await()
+            } else {
+                ref.update(
+                    mapOf(
+                        "status" to status.name,
+                        "note" to note.trim().take(300),
+                        "version" to existingRecord.version + 1L,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveHomework(
+        center: TutoringCenter,
+        student: StudentRecord,
+        assignedDate: String,
+        title: String,
+        content: String,
+        status: HomeworkStatus,
+        readinessScore: Int,
+        comment: String
+    ): Result<Unit> {
+        val id = UUID.randomUUID().toString().replace("-", "").take(20)
+        val path = "centers/${center.id}/homework/$id"
+        return try {
+            val uid = requireUserId()
+            val payload = mapOf(
+                "ownerUid" to center.ownerUid,
+                "teacherUid" to uid,
+                "memberUids" to center.memberUids.ifEmpty { listOf(uid) },
+                "studentId" to student.id,
+                "groupId" to student.groupId,
+                "assignedDate" to assignedDate,
+                "title" to title.trim().take(150),
+                "content" to content.trim().take(1000),
+                "completionStatus" to status.name,
+                "readinessScore" to readinessScore.coerceIn(0, 100).toLong(),
+                "teacherComment" to comment.trim().take(500),
+                "version" to 1L,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            centerDoc(center.id).collection("homework").document(id).set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveTest(
+        center: TutoringCenter,
+        title: String,
+        subject: String,
+        groupId: String,
+        durationMinutes: Int,
+        questions: List<TestQuestion>
+    ): Result<Unit> {
+        val id = UUID.randomUUID().toString().replace("-", "").take(20)
+        val path = "centers/${center.id}/tests/$id"
+        return try {
+            val uid = requireUserId()
+            val qMaps = questions.mapIndexed { idx, q ->
+                mapOf(
+                    "index" to (idx + 1).toLong(),
+                    "text" to q.text.trim(),
+                    "optionA" to q.optionA.trim(),
+                    "optionB" to q.optionB.trim(),
+                    "optionC" to q.optionC.trim(),
+                    "optionD" to q.optionD.trim(),
+                    "correctOption" to q.correctOption.trim().uppercase(),
+                    "anchorId" to q.anchorId.trim()
+                )
+            }
+            val anchorCalibrated = questions.any { it.anchorId.isNotBlank() }
+            val payload = mapOf(
+                "ownerUid" to center.ownerUid,
+                "teacherUid" to uid,
+                "memberUids" to center.memberUids.ifEmpty { listOf(uid) },
+                "title" to title.trim().take(160),
+                "subject" to subject.trim().take(100),
+                "groupId" to groupId,
+                "durationMinutes" to durationMinutes.coerceIn(1, 360).toLong(),
+                "questionCount" to qMaps.size.toLong(),
+                "questions" to qMaps,
+                "anchorCalibrated" to anchorCalibrated,
+                "version" to 1L,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            centerDoc(center.id).collection("tests").document(id).set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun submitTestAttempt(
+        center: TutoringCenter,
+        attemptKey: String,
+        test: AssessmentTest,
+        student: StudentRecord,
+        mode: TestMode,
+        answers: List<String>,
+        uncertainQuestions: List<Int>,
+        raschTheta: Double,
+        raschSe: Double
+    ): Result<TestAttempt> {
+        val safeKey = attemptKey.replace(Regex("[^a-zA-Z0-9_-]"), "").ifBlank {
+            UUID.randomUUID().toString().replace("-", "").take(24)
+        }
+        val path = "centers/${center.id}/testAttempts/$safeKey"
+        return try {
+            val uid = requireUserId()
+            val ref = centerDoc(center.id).collection("testAttempts").document(safeKey)
+
+            // Prevent duplicate submission for the same attemptKey
+            val existingSnap = try { ref.get().await() } catch (_: Exception) { null }
+            if (existingSnap != null && existingSnap.exists()) {
+                val existingAttempt = existingSnap.toObject(TestAttempt::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                if (existingAttempt != null) {
+                    return Result.success(existingAttempt)
+                }
+            }
+
+            val sortedQuestions = test.questions.sortedBy { it.index }
+            var correctCount = 0
+            val wrongIndices = mutableListOf<Long>()
+            sortedQuestions.forEachIndexed { idx, q ->
+                val given = answers.getOrNull(idx)?.trim()?.uppercase() ?: ""
+                if (given == q.correctOption.trim().uppercase()) {
+                    correctCount++
+                } else {
+                    wrongIndices += q.index
+                }
+            }
+            val total = sortedQuestions.size.coerceAtLeast(1)
+            val wrongCount = total - correctCount
+            val pct = (correctCount.toDouble() / total.toDouble()) * 100.0
+            val nowEpoch = System.currentTimeMillis() / 1000L
+
+            val payload = mapOf(
+                "ownerUid" to center.ownerUid,
+                "teacherUid" to uid,
+                "memberUids" to center.memberUids.ifEmpty { listOf(uid) },
+                "attemptKey" to safeKey,
+                "testId" to test.id,
+                "testTitle" to test.title,
+                "studentId" to student.id,
+                "groupId" to student.groupId,
+                "mode" to mode.name,
+                "answers" to answers,
+                "correctCount" to correctCount.toLong(),
+                "wrongCount" to wrongCount.toLong(),
+                "percentage" to pct,
+                "wrongQuestions" to wrongIndices,
+                "uncertainQuestions" to uncertainQuestions.map { it.toLong() },
+                "raschTheta" to raschTheta,
+                "raschSe" to raschSe,
+                "submittedAtEpoch" to nowEpoch,
+                "version" to 1L,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            ref.set(payload).await()
+
+            val attempt = TestAttempt(
+                id = safeKey,
+                ownerUid = center.ownerUid,
+                teacherUid = uid,
+                memberUids = center.memberUids,
+                attemptKey = safeKey,
+                testId = test.id,
+                testTitle = test.title,
+                studentId = student.id,
+                groupId = student.groupId,
+                mode = mode.name,
+                answers = answers,
+                correctCount = correctCount.toLong(),
+                wrongCount = wrongCount.toLong(),
+                percentage = pct,
+                wrongQuestions = wrongIndices,
+                uncertainQuestions = uncertainQuestions.map { it.toLong() },
+                raschTheta = raschTheta,
+                raschSe = raschSe,
+                submittedAtEpoch = nowEpoch
+            )
+            Result.success(attempt)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun recordPayment(
+        center: TutoringCenter,
+        student: StudentRecord,
+        monthKey: String,
+        paidAmount: Double,
+        alreadyPaidThisMonth: Double,
+        paymentDate: String,
+        paymentType: PaymentType,
+        note: String
+    ): Result<Unit> {
+        val id = UUID.randomUUID().toString().replace("-", "").take(20)
+        val path = "centers/${center.id}/payments/$id"
+        return try {
+            val uid = requireUserId()
+            val discountAmount = student.monthlyFee * (student.discountPercent.coerceIn(0.0, 100.0) / 100.0)
+            val netFee = (student.monthlyFee - discountAmount).coerceAtLeast(0.0)
+            val newDebt = (netFee - (alreadyPaidThisMonth + paidAmount)).coerceAtLeast(0.0)
+            val payload = mapOf(
+                "ownerUid" to center.ownerUid,
+                "teacherUid" to uid,
+                "memberUids" to center.memberUids.ifEmpty { listOf(uid) },
+                "studentId" to student.id,
+                "studentName" to student.fullName,
+                "monthKey" to monthKey,
+                "monthlyFee" to student.monthlyFee,
+                "discountAmount" to discountAmount,
+                "paidAmount" to paidAmount.coerceAtLeast(0.0),
+                "debtAmount" to newDebt,
+                "paymentDate" to paymentDate,
+                "paymentType" to paymentType.name,
+                "note" to note.trim().take(300),
+                "version" to 1L,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            centerDoc(center.id).collection("payments").document(id).set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun createNotification(
+        center: TutoringCenter,
+        studentId: String,
+        studentName: String,
+        type: NotificationType,
+        title: String,
+        message: String,
+        sentTelegram: Boolean
+    ): Result<Unit> {
+        val id = UUID.randomUUID().toString().replace("-", "").take(20)
+        val path = "centers/${center.id}/notifications/$id"
+        return try {
+            val uid = requireUserId()
+            val payload = mapOf(
+                "ownerUid" to center.ownerUid,
+                "teacherUid" to uid,
+                "memberUids" to center.memberUids.ifEmpty { listOf(uid) },
+                "studentId" to studentId,
+                "studentName" to studentName.take(120),
+                "type" to type.name,
+                "title" to title.trim().take(160),
+                "message" to message.trim().take(800),
+                "read" to false,
+                "sentTelegram" to sentTelegram,
+                "createdAtEpoch" to (System.currentTimeMillis() / 1000L),
+                "version" to 1L,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            centerDoc(center.id).collection("notifications").document(id).set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun markNotificationRead(center: TutoringCenter, notification: NotificationRecord): Result<Unit> {
+        val path = "centers/${center.id}/notifications/${notification.id}"
+        return try {
+            requireUserId()
+            centerDoc(center.id).collection("notifications").document(notification.id).update(
+                mapOf(
+                    "read" to true,
+                    "version" to notification.version + 1L,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveLocalBackupSnapshot(
+        center: TutoringCenter,
+        groups: List<StudyGroup>,
+        students: List<StudentRecord>,
+        tests: List<AssessmentTest>,
+        attempts: List<TestAttempt>,
+        payments: List<PaymentRecord>
+    ): String {
+        val root = JSONObject().apply {
+            put("centerName", center.name)
+            put("exportedAt", System.currentTimeMillis())
+            put("groups", JSONArray(groups.map {
+                JSONObject().apply {
+                    put("id", it.id)
+                    put("name", it.name)
+                    put("subject", it.subject)
+                    put("teacherName", it.teacherName)
+                    put("scheduleDays", it.scheduleDays)
+                    put("lessonTime", it.lessonTime)
+                }
+            }))
+            put("students", JSONArray(students.map {
+                JSONObject().apply {
+                    put("id", it.id)
+                    put("fullName", it.fullName)
+                    put("phone", it.phone)
+                    put("parentPhone", it.parentPhone)
+                    put("groupName", it.groupName)
+                    put("subject", it.subject)
+                    put("monthlyFee", it.monthlyFee)
+                    put("discountPercent", it.discountPercent)
+                }
+            }))
+            put("testsCount", tests.size)
+            put("attemptsCount", attempts.size)
+            put("paymentsCount", payments.size)
+        }.toString(2)
+
+        localDb.maintenanceDao().saveBackup(
+            LocalBackupEntity(
+                backupKey = "latest",
+                jsonPayload = root,
+                itemCount = groups.size + students.size + tests.size + attempts.size + payments.size
+            )
+        )
+        return root
+    }
+}
