@@ -58,8 +58,15 @@ jobs:
               -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      - name: Print signing certificate fingerprints
+        run: |
+          keytool -list -v -keystore debug.keystore -alias androiddebugkey \
+            -storepass android | grep -E 'SHA1:|SHA256:'
+
       - name: Build APK
-        run: gradle --no-daemon --stacktrace clean :app:assembleDebug
+        run: gradle --no-daemon --stacktrace clean :app:assembleDebug \
+          -PVERSION_CODE=${{ github.run_number }} \
+          -PVERSION_NAME=1.0.${{ github.run_number }}
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
