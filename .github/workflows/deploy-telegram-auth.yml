@@ -1,4 +1,4 @@
-name: Deploy NEURON Telegram authentication functions
+name: Deploy NEURON Telegram authentication functions and login page
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
 
       - name: Build and validate functions
         run: |
-          npm ci --prefix functions
+          npm install --prefix functions
           npm run build --prefix functions
 
       - name: Install Firebase CLI
@@ -37,6 +37,6 @@ jobs:
           printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/firebase-service-account.json"
           echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-service-account.json" >> "$GITHUB_ENV"
 
-      - name: Deploy only Telegram login functions
+      - name: Deploy Telegram auth functions and Hosting login page
         run: |
-          firebase deploy --project neuron-talim-nazorati --only             functions:createTeacherTelegramLogin,functions:completeTeacherTelegramLogin,functions:pollTeacherTelegramLogin             --non-interactive
+          firebase deploy --project neuron-talim-nazorati --only functions:createTeacherTelegramLogin,functions:completeTeacherTelegramLogin,functions:pollTeacherTelegramLogin,hosting --non-interactive
