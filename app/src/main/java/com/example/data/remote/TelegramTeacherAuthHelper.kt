@@ -105,11 +105,24 @@ object TelegramTeacherAuthHelper {
             .build()
         client.newCall(request).execute().use { response ->
             val raw = response.body?.string().orEmpty()
-            val json = if (raw.isBlank()) JSONObject() else JSONObject(raw)
+            val trimmed = raw.trimStart()
+            if (trimmed.startsWith("<") || !trimmed.startsWith("{")) {
+                throw IllegalStateException(
+                    "Telegram serveri JSON emas, HTML javob qaytardi (HTTP ${response.code}). " +
+                        "Server funksiyalari hali joylanmagan yoki manzil noto‘g‘ri."
+                )
+            }
+            val json = try {
+                JSONObject(raw)
+            } catch (_: Exception) {
+                throw IllegalStateException(
+                    "Telegram serveridan noto‘g‘ri JSON javobi keldi (HTTP ${response.code})."
+                )
+            }
             if (!response.isSuccessful) {
                 throw IllegalStateException(
                     json.optString("error").ifBlank {
-                        "Server xatosi (" + response.code + "). Keyinroq qayta urinib ko‘ring."
+                        "Server xatosi (${response.code}). Keyinroq qayta urinib ko‘ring."
                     }
                 )
             }
