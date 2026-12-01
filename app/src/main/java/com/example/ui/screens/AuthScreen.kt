@@ -48,6 +48,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -76,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.R
 import com.example.data.remote.GoogleAuthHelper
+import com.example.data.remote.TelegramTeacherAuthHelper
 import com.example.ui.components.CleanCard
 import com.example.ui.components.WinterFrostBackdrop
 import com.example.ui.components.softNeumorphic
@@ -124,16 +126,19 @@ fun AuthScreen(
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        // Let first frame commit before Play Services CredentialManager IPC
-        delay(120L)
-        GoogleAuthHelper.attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = onAuthSuccess,
-            onUnauthenticated = {},
-            scope = scope
-        )
+    LaunchedEffect(entryMode) {
+        // Keep automatic Google sign-in within the existing parent entry flow.
+        // New teacher accounts start with Telegram authentication instead.
+        if (entryMode == AuthEntryMode.PARENT_PORTAL) {
+            delay(120L)
+            GoogleAuthHelper.attemptAutoSignIn(
+                context = context,
+                credentialManager = credentialManager,
+                onAuthSuccess = onAuthSuccess,
+                onUnauthenticated = {},
+                scope = scope
+            )
+        }
     }
 
     WinterFrostBackdrop(
@@ -296,7 +301,7 @@ fun AuthScreen(
                                     )
                                     Spacer(Modifier.height(2.dp))
                                     Text(
-                                        text = "Google hisobingiz bilan 1 soniyada kiring. Internet o‘chganda ham ma’lumotlar yo‘qolmaydi.",
+                                        text = "Yangi ustoz akkauntini Telegram orqali oching. Avvalgi akkauntlar uchun Google kirish ham saqlangan.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -336,6 +341,58 @@ fun AuthScreen(
                                     isLoading = true
                                     scope.launch {
                                         onBeforeTeacherSignIn()
+                                        val result = TelegramTeacherAuthHelper.signIn(context)
+                                        result.onSuccess {
+                                            isLoading = false
+                                            onAuthSuccess()
+                                        }.onFailure { error ->
+                                            isLoading = false
+                                            errorMessage = error.localizedMessage
+                                                ?: "Telegram orqali kirishda xatolik yuz berdi."
+                                        }
+                                    }
+                                },
+                                enabled = !isLoading,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PrimaryBlue,
+                                    contentColor = Color.White
+                                ),
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(54.dp)
+                                    .testTag("telegram_teacher_sign_in_button")
+                            ) {
+                                if (isLoading) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(22.dp),
+                                        color = Color.White,
+                                        strokeWidth = 2.5.dp
+                                    )
+                                } else {
+                                    Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = "Telegram orqali yangi akkaunt yaratish",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = "Telegram sahifasida hisobingizni tasdiqlang. Tasdiqlangach ilovaga qayting.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.height(10.dp))
+
+                            OutlinedButton(
+                                onClick = {
+                                    errorMessage = null
+                                    isLoading = true
+                                    scope.launch {
+                                        onBeforeTeacherSignIn()
                                         GoogleAuthHelper.onGoogleSignInClicked(
                                             context = context,
                                             credentialManager = credentialManager,
@@ -355,27 +412,22 @@ fun AuthScreen(
                                     }
                                 },
                                 enabled = !isLoading,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = PrimaryBlue,
-                                    contentColor = Color.White
-                                ),
                                 shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(54.dp)
-                                    .testTag("google_sign_in_button")
+                                    .height(50.dp)
+                                    .testTag("legacy_google_sign_in_button")
                             ) {
                                 if (isLoading) {
                                     CircularProgressIndicator(
-                                        modifier = Modifier.size(22.dp),
-                                        color = Color.White,
-                                        strokeWidth = 2.5.dp
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.2.dp
                                     )
                                 } else {
                                     Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null)
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        text = "Google hisobi bilan kirish",
+                                        text = "Eski akkaunt — Google bilan kirish",
                                         style = MaterialTheme.typography.labelLarge
                                     )
                                 }
